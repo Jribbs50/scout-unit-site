@@ -1,0 +1,582 @@
+// Prisma schema for one troop or pack website.
+// Database: PostgreSQL
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// ENUMS
+// ============================================
+
+// DEPRECATED: Old single-role enum (to be removed after migration)
+enum UserRole {
+  parent
+  scout
+  leader
+}
+
+// New multi-role RBAC enum
+enum Role {
+  PARENT
+  SCOUT
+  LEADER
+  SCOUT_LEADER // Scout with leader privileges (web scribe)
+  ADMIN_LEADER
+}
+
+enum UnitType {
+  TROOP
+  PACK
+}
+
+enum MembershipStatus {
+  PENDING // invited but not accepted
+  ACTIVE // active member
+  INACTIVE // deactivated (temporary)
+  ARCHIVED // archived for history (permanent soft delete)
+}
+
+enum MembershipType {
+  SCOUT // scout member
+  ADULT // adult member (parent/leader)
+}
+
+enum AuditAction {
+  USER_CREATED
+  USER_DEACTIVATED
+  USER_REACTIVATED
+  USER_DELETED
+  PERSON_CREATED
+  PERSON_UPDATED
+  PERSON_DEACTIVATED
+  PERSON_REACTIVATED
+  PERSON_ARCHIVED
+  FAMILY_CREATED
+  FAMILY_UPDATED
+  FAMILY_DELETED
+  MEMBERSHIP_CREATED
+  MEMBERSHIP_ACTIVATED
+  MEMBERSHIP_DEACTIVATED
+  MEMBERSHIP_ARCHIVED
+  MEMBERSHIP_PERMANENTLY_DELETED
+  MEMBERSHIP_UNLINKED
+  PERSON_DELETED
+  ROLE_GRANTED
+  ROLE_REVOKED
+  INVITATION_SENT
+  INVITATION_RESENT
+  INVITATION_REVOKED
+  INVITATION_ACCEPTED
+  ROSTER_EXPORTED
+  ARCHIVED_ROSTER_EXPORTED
+}
+
+enum EventVisibility {
+  public
+  member_only
+}
+
+enum RsvpStatus {
+  going
+  not_going
+}
+
+enum DocumentCategory {
+  medical_blank
+  policy
+  gear
+  misc
+  resources
+  agendas
+}
+
+enum NewsCategory {
+  campouts
+  service
+  advancement
+  coh
+  general
+  misc
+}
+
+enum EventCategory {
+  troop_meeting
+  patrol_meeting
+  campout
+  committee_meeting
+  plc
+  court_of_honor
+  service_project
+  special_event
+}
+
+enum PaymentMethod {
+  cash
+  check
+  scout_account
+  venmo
+}
+
+// ============================================
+// MODELS
+// ============================================
+
+model User {
+  id           String  @id @default(uuid())
+  email        String  @unique
+  passwordHash String?
+  displayName  String  @map("display_name")
+
+  // DEPRECATED: Old single-role field (to be removed after migration)
+  role UserRole @default(parent)
+
+  // DEPRECATED: Old parent-scout relationship (to be removed after migration)
+  parentId String? @map("parent_id")
+  parent   User?   @relation("ParentScout", fields: [parentId], references: [id])
+  scouts   User[]  @relation("ParentScout")
+
+  // NEW: Link to Person model
+  personId String? @unique @map("person_id")
+  person   Person? @relation(fields: [personId], references: [id])
+
+  // NEW: Active status
+  isActive Boolean @default(true) @map("is_active")
+
+  // Email subscription preferences (opt-in by default)
+  subscribeToNews   Boolean @default(true) @map("subscribe_to_news")
+  subscribeToEvents Boolean @default(true) @map("subscribe_to_events")
+
+  // Calendar subscription
+  calendarToken          String?   @unique @map("calendar_token")
+  calendarTokenCreatedAt DateTime? @map("calendar_token_created_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // NEW: Multi-role support
+  roles UserRole_New[]
+
+  // Relations (kept for historical events/RSVPs)
+  eventsCreated         Event[]              @relation("EventCreator")
+  rsvps                 EventRsvp[]
+  rsvpsSubmitted        EventRsvp[]          @relation("RsvpSubmitter")
+  permissionAcks        EventPermissionAck[] @relation("ParentPermissions")
+  permissionAcksAsScout EventPermissionAck[] @relation("ScoutPermissions")
+  paymentMarks          PaymentMark[]        @relation("ParentPayments")
+  paymentMarksAsScout   PaymentMark[]        @relation("ScoutPayments")
+  documentsUpdated      Document[]
+  newsPosts             NewsPost[]
+
+  // Emergency contacts confirmed for an event: as the attendee, and as the adult who confirmed
+  emergencyContactsAsAttendee EventEmergencyContact[] @relation("EmergencyContactAttendee")
+  emergencyContactsConfirmed  EventEmergencyContact[] @relation("EmergencyContactConfirmer")
+
+  // NEW: Audit logs
+  auditLogs AuditLog[]
+
+  // NextAuth fields
+  emailVerified DateTime? @map("email_verified")
+  image         String?
+  accounts      Account[]
+  sessions      Session[]
+
+  @@index([isActive])
+  @@map("users")
+}
+
+// NextAuth Account model
+model Account {
+  id                String  @id @default(uuid())
+  userId            String  @map("user_id")
+  type              String
+  provider          String
+  providerAccountId String  @map("provider_account_id")
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+// NextAuth Session model
+model Session {
+  id           String   @id @default(uuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+// NextAuth VerificationToken model
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+model Event {
+  id            String          @id @default(uuid())
+  title         String
+  startDatetime DateTime        @map("start_datetime")
+  endDatetime   DateTime?       @map("end_datetime")
+  locationText  String          @map("location_text")
+  category      EventCategory   @default(troop_meeting)
+  rsvpRequired  Boolean         @default(false) @map("rsvp_required")
+  costAmount    Float?          @map("cost_amount")
+  description   String?         @db.Text
+  packingNotes  String?         @map("packing_notes") @db.Text
+  visibility    EventVisibility @default(member_only)
+
+  /// When true, cron sends a reminder email `reminderOffsetHours` before `startDatetime`.
+  sendReminderEmail   Boolean   @default(true) @map("send_reminder_email")
+  reminderOffsetHours Int       @default(48) @map("reminder_offset_hours")
+  reminderSentAt      DateTime? @map("reminder_sent_at")
+
+  createdById String   @map("created_by_id")
+  createdBy   User     @relation("EventCreator", fields: [createdById], references: [id])
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  rsvps             EventRsvp[]
+  permissionAcks    EventPermissionAck[]
+  paymentMarks      PaymentMark[]
+  emergencyContacts EventEmergencyContact[]
+
+  @@index([startDatetime])
+  @@index([visibility])
+  @@map("events")
+}
+
+model EventRsvp {
+  id                     String     @id @default(uuid())
+  eventId                String     @map("event_id")
+  event                  Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  userId                 String     @map("user_id")
+  user                   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  submittedById          String     @map("submitted_by_id")
+  submittedBy            User       @relation("RsvpSubmitter", fields: [submittedById], references: [id])
+  status                 RsvpStatus
+  parentConfirmed        Boolean    @default(false) @map("parent_confirmed")
+  /// Last time a weekly "approve or deny" reminder went to the scout's parents.
+  approvalReminderSentAt DateTime?  @map("approval_reminder_sent_at")
+  needRide               Boolean    @default(false) @map("need_ride")
+  canDrive               Boolean    @default(false) @map("can_drive")
+  updatedAt              DateTime   @updatedAt @map("updated_at")
+
+  @@unique([eventId, userId])
+  @@map("event_rsvps")
+}
+
+model EventPermissionAck {
+  id             String   @id @default(uuid())
+  eventId        String   @map("event_id")
+  event          Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  parentUserId   String   @map("parent_user_id")
+  parentUser     User     @relation("ParentPermissions", fields: [parentUserId], references: [id], onDelete: Cascade)
+  scoutUserId    String?  @map("scout_user_id")
+  scoutUser      User?    @relation("ScoutPermissions", fields: [scoutUserId], references: [id])
+  acknowledgedAt DateTime @default(now()) @map("acknowledged_at")
+  ipAddress      String?  @map("ip_address")
+
+  @@unique([eventId, parentUserId, scoutUserId])
+  @@map("event_permission_acks")
+}
+
+model PaymentMark {
+  id            String        @id @default(uuid())
+  eventId       String        @map("event_id")
+  event         Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  parentUserId  String        @map("parent_user_id")
+  parentUser    User          @relation("ParentPayments", fields: [parentUserId], references: [id], onDelete: Cascade)
+  scoutUserId   String?       @map("scout_user_id")
+  scoutUser     User?         @relation("ScoutPayments", fields: [scoutUserId], references: [id])
+  amount        Float?
+  paymentMethod PaymentMethod @map("payment_method")
+  note          String?
+  markedAt      DateTime      @default(now()) @map("marked_at")
+
+  @@unique([eventId, parentUserId, scoutUserId])
+  @@map("payment_marks")
+}
+
+model Document {
+  id          String           @id @default(uuid())
+  title       String
+  category    DocumentCategory
+  fileUrl     String           @map("file_url")
+  version     String?
+  /// If true, only LEADER and ADMIN_LEADER can view (not SCOUT_LEADER, parents, scouts).
+  leaderOnly  Boolean          @default(false) @map("leader_only")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+  updatedById String           @map("updated_by_id")
+  updatedBy   User             @relation(fields: [updatedById], references: [id])
+
+  @@index([category])
+  @@index([leaderOnly])
+  @@map("documents")
+}
+
+model NewsPost {
+  id           String       @id @default(uuid())
+  title        String
+  slug         String       @unique
+  category     NewsCategory
+  excerpt      String?
+  body         String       @db.Text
+  heroImageUrl String?      @map("hero_image_url")
+  publishedAt  DateTime     @default(now()) @map("published_at")
+  authorUserId String       @map("author_user_id")
+  author       User         @relation(fields: [authorUserId], references: [id])
+
+  @@index([publishedAt])
+  @@index([category])
+  @@map("news_posts")
+}
+
+model EagleScout {
+  id       String  @id @default(uuid())
+  name     String
+  year     Int
+  photoUrl String? @map("photo_url")
+
+  @@index([year])
+  @@map("eagle_scouts")
+}
+
+model HeroImage {
+  id        String   @id @default(uuid())
+  imageUrl  String   @map("image_url")
+  altText   String?  @map("alt_text")
+  sortOrder Int      @default(0) @map("sort_order")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([active, sortOrder])
+  @@map("hero_images")
+}
+
+model ContactMessage {
+  id          String    @id @default(uuid())
+  name        String
+  email       String
+  phone       String?
+  scoutName   String?   @map("scout_name")
+  scoutAge    String?   @map("scout_age")
+  message     String    @db.Text
+  responded   Boolean   @default(false)
+  respondedAt DateTime? @map("responded_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([responded, respondedAt])
+  @@index([createdAt])
+  @@map("contact_messages")
+}
+
+// ============================================
+// ROSTER & FAMILY MODELS
+// ============================================
+
+model Person {
+  id          String    @id @default(uuid())
+  firstName   String    @map("first_name")
+  lastName    String    @map("last_name")
+  dateOfBirth DateTime? @map("date_of_birth") @db.Date
+  phone       String?
+  email       String? // optional, non-unique (scouts may not have, adults might share)
+
+  // Status
+  isActive Boolean @default(true) @map("is_active")
+
+  // Timestamps
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  user              User? // optional User account (scouts may not have)
+  familyMemberships FamilyMembership[]
+
+  @@index([lastName, firstName])
+  @@index([isActive])
+  @@map("people")
+}
+
+model UserRole_New {
+  id     String @id @default(uuid())
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role   Role
+
+  grantedAt DateTime @default(now()) @map("granted_at")
+  grantedBy String?  @map("granted_by") // userId who granted this role
+
+  @@unique([userId, role])
+  @@index([userId])
+  @@index([role])
+  @@map("user_roles")
+}
+
+model FamilyGroup {
+  id              String  @id @default(uuid())
+  name            String // e.g., "Smith Family"
+  primaryLastName String? @map("primary_last_name") // for sorting
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  memberships       FamilyMembership[]
+  emergencyContacts EmergencyContact[]
+
+  @@index([primaryLastName])
+  @@map("family_groups")
+}
+
+model FamilyMembership {
+  id            String      @id @default(uuid())
+  familyGroupId String      @map("family_group_id")
+  familyGroup   FamilyGroup @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+  personId      String      @map("person_id")
+  person        Person      @relation(fields: [personId], references: [id], onDelete: Cascade)
+
+  type   MembershipType
+  status MembershipStatus @default(PENDING)
+
+  // For pending invitations
+  invitedEmail String?   @map("invited_email")
+  inviteToken  String?   @unique @map("invite_token")
+  inviteExpiry DateTime? @map("invite_expiry")
+  invitedBy    String?   @map("invited_by") // userId who sent invite
+  acceptedBy   String?   @map("accepted_by") // userId who accepted
+
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+  activatedAt DateTime? @map("activated_at")
+
+  @@unique([familyGroupId, personId])
+  @@index([personId])
+  @@index([status])
+  @@index([inviteToken])
+  @@map("family_memberships")
+}
+
+/// A family's saved emergency contacts, managed by the adults in My Family.
+/// Scouts never see or edit these.
+model EmergencyContact {
+  id            String      @id @default(uuid())
+  familyGroupId String      @map("family_group_id")
+  familyGroup   FamilyGroup @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+
+  name         String
+  phone        String
+  relationship String
+
+  sortOrder Int @default(0) @map("sort_order")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([familyGroupId])
+  @@map("emergency_contacts")
+}
+
+/// The two emergency contacts confirmed for one attendee on one campout.
+///
+/// Stored as a snapshot rather than a link to EmergencyContact: the roster for
+/// a trip must keep showing who was reachable that weekend even after the
+/// family edits their saved contacts.
+model EventEmergencyContact {
+  id      String @id @default(uuid())
+  eventId String @map("event_id")
+  event   Event  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  /// The person attending — a scout, or an adult attending in their own right.
+  attendeeUserId String @map("attendee_user_id")
+  attendee       User   @relation("EmergencyContactAttendee", fields: [attendeeUserId], references: [id], onDelete: Cascade)
+
+  /// The adult who confirmed them for this event.
+  confirmedById String @map("confirmed_by_id")
+  confirmedBy   User   @relation("EmergencyContactConfirmer", fields: [confirmedById], references: [id])
+
+  contact1Name         String @map("contact1_name")
+  contact1Phone        String @map("contact1_phone")
+  contact1Relationship String @map("contact1_relationship")
+
+  contact2Name         String @map("contact2_name")
+  contact2Phone        String @map("contact2_phone")
+  contact2Relationship String @map("contact2_relationship")
+
+  confirmedAt DateTime @default(now()) @map("confirmed_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@unique([eventId, attendeeUserId])
+  @@index([eventId])
+  @@map("event_emergency_contacts")
+}
+
+// One row per deployed site. A missing row means setup has not been finished.
+model SiteSettings {
+  id                  String   @id @default("default")
+  unitType            UnitType @default(TROOP) @map("unit_type")
+  unitNumber          String   @map("unit_number")
+  city                String   @default("")
+  state               String   @default("")
+  tagline             String   @default("Adventure. Leadership. Service.")
+  accentColor         String   @default("#16a34a") @map("accent_color")
+  meetingSchedule     String   @default("") @map("meeting_schedule") @db.Text
+  meetingTime         String   @default("") @map("meeting_time")
+  meetingTimeNote     String   @default("") @map("meeting_time_note")
+  meetingLocation     String   @default("") @map("meeting_location")
+  meetingAddress      String   @default("") @map("meeting_address")
+  leaderTitle         String   @default("Scoutmaster") @map("leader_title")
+  leaderName          String   @default("") @map("leader_name")
+  councilName         String   @default("") @map("council_name")
+  councilUrl          String   @default("") @map("council_url")
+  charterOrganization String   @default("") @map("charter_organization")
+  facebookGroupUrl    String   @default("") @map("facebook_group_url")
+  setupComplete       Boolean  @default(false) @map("setup_complete")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("site_settings")
+}
+
+model AuditLog {
+  id     String      @id @default(uuid())
+  userId String      @map("user_id") // who performed the action
+  user   User        @relation(fields: [userId], references: [id])
+  action AuditAction
+
+  // Target of the action
+  targetType String @map("target_type") // "User", "Person", "FamilyGroup", etc.
+  targetId   String @map("target_id")
+
+  // Additional context (JSON)
+  metadata Json?
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([targetType, targetId])
+  @@index([action])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
